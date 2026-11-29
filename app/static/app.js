@@ -83,6 +83,8 @@ function makeToc(root) {
 async function showArticle(slug) {
   const title = decodeURIComponent(slug).replaceAll("_"," ");
   $("crumb").textContent = title;
+  const started=performance.now();
+  const timer=setInterval(()=>{const elapsed=Math.floor((performance.now()-started)/1000);if(elapsed>=5)$("page-state").textContent="Loading article from Wikipedia… "+elapsed+"s";},1000);
   try {
     const page = await requestJson(await fetch("/api/page/" + slug));
     currentArticle = page;
@@ -94,6 +96,11 @@ async function showArticle(slug) {
     $("updated").textContent = page.updated ? "Wikipedia revision · " + new Date(page.updated).toLocaleDateString() : "From Wikipedia";
     // The API sanitises HTML and rewrites article links to local /wiki routes.
     $("article-html").innerHTML = page.html;
+    for(const img of $("article-html").querySelectorAll("img")){
+      const fallback=()=>{const text=document.createElement("span");text.className="media-unavailable";text.textContent="Image unavailable"+(img.alt?": "+img.alt:"");img.replaceWith(text);};
+      img.addEventListener("error",fallback,{once:true});
+      if(img.complete&&!img.naturalWidth)fallback();
+    }
     makeToc($("article-html"));
     const footer = $("attribution");
     footer.replaceChildren();
@@ -123,7 +130,8 @@ async function showArticle(slug) {
     });
   } catch (error) {
     $("page-state").textContent = error.message + " Try searching for the article instead.";
-  }
+    const retry=put($("page-state"),"button","Retry article");retry.type="button";retry.onclick=()=>{$("page-state").textContent="Loading article from Wikipedia…";void showArticle(slug);};
+  }finally{clearInterval(timer);}
 }
 function inline(parent, text, sources) {
   const tokens = /(\[\d+\]|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
