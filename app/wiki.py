@@ -16,6 +16,7 @@ API = "https://en.wikipedia.org/w/rest.php/v1"
 CACHE: OrderedDict[str, tuple[float, dict]] = OrderedDict()
 CACHE_TTL = 600
 CACHE_MAX = 32
+ARTICLE_LOCKS = [asyncio.Lock() for _ in range(32)]
 STOP = set("what who where when why how which can could would should is are was were did does do the and or to a an of by with in for from on this that me about tell explain compare between please wikipedia history describe summary main important facts".split())
 TAGS = {"p", "b", "i", "strong", "em", "u", "s", "blockquote", "hr", "br", "h1", "h2", "h3", "h4", "h5", "h6", "div", "span", "section", "figure", "figcaption", "small", "ul", "ol", "li", "dl", "dt", "dd", "table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption", "a", "sup", "sub", "code", "pre", "img"}
 ATTRS = {"*": ["id", "class", "title"], "a": ["href", "title", "id", "class", "rel"], "img": ["src", "alt", "width", "height", "loading"], "td": ["colspan", "rowspan"], "th": ["colspan", "rowspan"]}
@@ -49,11 +50,16 @@ def safe_href(value: str, image: bool = False) -> str | None:
         value = "https://en.wikipedia.org" + value
     if value.startswith("#") and not image:
         return value
-    url = urlsplit(value)
+    try:
+        url = urlsplit(value)
+        if url.username or url.password or url.port not in (None,443):
+            return None
+    except ValueError:
+        return None
     if url.scheme != "https":
         return None
     if image:
-        return value if url.hostname in {"upload.wikimedia.org", "commons.wikimedia.org", "en.wikipedia.org"} else None
+        return value if url.hostname == "upload.wikimedia.org" and url.path.startswith("/wikipedia/") else None
     if url.hostname == "en.wikipedia.org" and url.path.startswith("/wiki/"):
         title = unquote(url.path[len("/wiki/"):])
         if title.startswith(("Special:", "File:", "Help:", "Wikipedia:", "Category:", "Template:")):
@@ -67,6 +73,13 @@ def clean_article(html: str) -> tuple[str, list[dict]]:
     for node in soup(["script", "style", "iframe", "form", "object", "embed", "svg", "math", "noscript", "template", "meta", "link"]):
         node.decompose()
     body = soup.body or soup
+    # Remove maintenance/publishing metadata, not normal citations or facts.
+    for node in body.select(".cs1-maint,.cs1-visible-error,.cs1-hidden-error,.citation-comment,.Z3988,.mw-editsection,.mw-empty-elt,.mw-hidden-catlinks,.mw-cite-backlink"):
+        if node.parent is not None:
+            node.decompose()
+    for node in body.select(".error"):
+        if node.parent is not None and re.search(r"script error|template error|lua error|citation error",node.get_text(" ",strip=True),re.I):
+            node.decompose()
     for link in body.find_all("a", href=True):
         href = safe_href(str(link.get("href", "")))
         if href:
@@ -78,12 +91,25 @@ def clean_article(html: str) -> tuple[str, list[dict]]:
             link.attrs.pop("href", None)
     for img in body.find_all("img"):
         src = safe_href(str(img.get("src", "")), image=True)
+        if not src:
+            for candidate in str(img.get("srcset","")).split(","):
+                parts=candidate.strip().split()
+                if parts and (src:=safe_href(parts[0],image=True)):
+                    break
         if src:
             img["src"] = src
             img["loading"] = "lazy"
             img.attrs.pop("srcset", None)
+            for attr in ("width","height"):
+                value=str(img.get(attr,""))
+                if not value.isdigit() or not 1<=int(value)<=10000:
+                    img.attrs.pop(attr,None)
+            if not img.get("alt"):
+                img["alt"]="Wikipedia media"
         else:
-            img.decompose()
+            placeholder=soup.new_tag("span",attrs={"class":"media-unavailable"})
+            placeholder.string="Image unavailable"+(": "+str(img.get("alt"))[:180] if img.get("alt") else "")
+            img.replace_with(placeholder)
     chunks = []
     heading = "Introduction"
     for node in body.find_all(["h2", "h3", "p", "li", "blockquote"]):
@@ -118,6 +144,12 @@ def passages(article: dict, question: str, limit: int = 5) -> list[dict]:
 
 async def article(client: httpx.AsyncClient, title: str) -> dict:
     title = normalized_title(title)
+    # A bounded lock stripe coalesces simultaneous requests for one article.
+    async with ARTICLE_LOCKS[hash(title)%len(ARTICLE_LOCKS)]:
+        return await _article_cached(client,title)
+
+
+async def _article_cached(client,title):
     cached = CACHE.get(title)
     now = time.monotonic()
     if cached and now < cached[0]:
@@ -146,7 +178,7 @@ async def article(client: httpx.AsyncClient, title: str) -> dict:
               "license": data.get("license", {}),
               "url": "https://en.wikipedia.org/wiki/" + quote(key, safe="/():"),
               "html": markup, "_chunks": chunks}
-    CACHE[title] = (now + CACHE_TTL, record)
+    CACHE[title] = (time.monotonic() + CACHE_TTL, record)
     CACHE.move_to_end(title)
     while len(CACHE) > CACHE_MAX:
         CACHE.popitem(last=False)
