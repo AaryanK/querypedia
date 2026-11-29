@@ -41,3 +41,7 @@ AI-generated answers may be inaccurate; follow citations to original articles to
 ## Tests
 
 Install requirements.txt and pytest, then run: python -m pytest -q.
+
+### Reader remediation
+
+The article sanitizer retains direct HTTPS Wikimedia upload images, numeric dimensions and normal reference links, removes known citation/template maintenance metadata, and renders an explicit fallback for unavailable media. Per-title cache misses are coalesced by bounded lock stripes; the existing ten-minute TTL is measured after fetch completion. Mobile infoboxes stack and the ask trigger no longer covers article content. Offline regression fixtures cover Nepal and Einstein cache behavior; live upstream articles must still be checked separately.
